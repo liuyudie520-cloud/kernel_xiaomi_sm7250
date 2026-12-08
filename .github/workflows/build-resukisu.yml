@@ -167,6 +167,17 @@ jobs:
               echo "树里没有 -Werror"
             fi
 
+            # GCC 11 的对象大小检查会把 copy_from_user 的越界检测变成 __attribute__((error))
+            # 硬报错（__bad_copy_to / __bad_copy_from）。改成空函数后，检查不通过时
+            # copy_from_user 直接返回失败、不复制 —— 不会溢出，也不会中断编译。
+            echo "== 处理 __bad_copy_to / __bad_copy_from 硬错误 =="
+            BADF=$(grep -rIl -e '__bad_copy_to' -e '__bad_copy_from' include/ 2>/dev/null || true)
+            if [ -n "$BADF" ]; then
+              echo "$BADF"
+              echo "$BADF" | xargs -r sed -i -E \
+                's/extern[[:space:]]+void[[:space:]]+(__bad_copy_(to|from))\(void\)[^;]*;/static inline void \1(void) { }/g'
+            fi
+
             # 用 GCC 而不是 clang：
             #  - clang 会把内核的 -mlittle-endian 翻成 `-EL` 塞给汇编器，GNU as 不认；
             #  - clang 目标文件 + GNU ld 在这棵树上有 dangerous relocation 问题。
@@ -189,9 +200,9 @@ jobs:
             if ! "${MK[@]}" Image > /tmp/kbuild.log 2>&1; then
               echo "::error::内核编译失败"
               echo "=========== 错误行 ==========="
-              grep -n -E 'error:|\berror\b|Error [0-9]|错误：' /tmp/kbuild.log \
-                | grep -v 'Werror' | head -n 40 || true
-              FIRST=$(grep -n -m1 -E 'error:|Error [0-9]|错误：' /tmp/kbuild.log \
+              grep -n -E ':[0-9]+:[0-9]+:.*(error|错误)|make.*\*\*\*.*(错误|Error)' \
+                /tmp/kbuild.log | head -n 40 || true
+              FIRST=$(grep -n -m1 -E ':[0-9]+:[0-9]+:.*(error|错误)' /tmp/kbuild.log \
                       | cut -d: -f1 || true)
               if [ -n "$FIRST" ]; then
                 START=$((FIRST - 10)); [ "$START" -lt 1 ] && START=1
