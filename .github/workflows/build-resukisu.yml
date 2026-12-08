@@ -195,6 +195,22 @@ jobs:
               echo "gsi.c: __packed 使用处已清理"
             fi
 
+            # 小米的 RTIC 改动把 selinux_state 放进 .bss.rtic 自定义段，而链接脚本里
+            # 没有这个段 -> 变 orphan section、放得离代码很远，ADRP（±4GB）够不着，
+            # 链接报 "relocation truncated to fit: R_AARCH64_ADR_PREL_PG_HI21"。
+            # 并回普通 .bss（零初始化可写数据，功能等价）。
+            echo "== 处理 .bss.rtic 自定义段 =="
+            RTIC=$(grep -rIl -e 'bss\.rtic' --include='*.c' --include='*.h' --include='*.S' \
+                        . 2>/dev/null || true)
+            if [ -n "$RTIC" ]; then
+              echo "$RTIC"
+              echo "$RTIC" | xargs -r sed -i 's/bss\.rtic/bss/g'
+            else
+              echo "没搜到 bss.rtic（可能在别的写法里）"
+              grep -rIn 'rtic' --include='*.c' --include='*.h' --include='*.lds*' . 2>/dev/null \
+                | head -n 20 || true
+            fi
+
             # 用 GCC 而不是 clang：
             #  - clang 会把内核的 -mlittle-endian 翻成 `-EL` 塞给汇编器，GNU as 不认；
             #  - clang 目标文件 + GNU ld 在这棵树上有 dangerous relocation 问题。
