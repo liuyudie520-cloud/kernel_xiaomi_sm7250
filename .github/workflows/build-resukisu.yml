@@ -1,0 +1,283 @@
+name: Build picasso kernel with ReSukiSU
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "内核源码仓库（默认上游 EndCredits）"
+        type: string
+        default: EndCredits/kernel_xiaomi_sm7250
+      kernel_ref:
+        description: "内核分支：MIUI 用 picasso-r-oss；类原生 Android 13+ 用 android-4.19-main"
+        type: string
+        default: picasso-r-oss
+      defconfig:
+        description: "defconfig 相对路径（留空自动探测）"
+        type: string
+        default: ""
+      resukisu_ref:
+        description: "ReSukiSU / BakaSU 分支或 tag（留空=main）"
+        type: string
+        default: "main"
+
+permissions:
+  contents: read
+
+env:
+  JOBS: "4"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: kernel
+
+    steps:
+      - name: Checkout workflow files
+        uses: actions/checkout@v5
+        with:
+          path: ci
+          fetch-depth: 1
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Show kernel info
+        run: |
+          git log --oneline -1
+          echo "---- vendor defconfigs ----"
+          ls arch/arm64/configs/vendor 2>/dev/null | head -n 40 || true
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+            zip unzip curl wget git python3 xz-utils
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu || true
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi \
+            || sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf \
+            || true
+
+      - name: Toolchain check
+        run: |
+          for t in aarch64-linux-gnu-gcc aarch64-linux-gnu-as aarch64-linux-gnu-ld \
+                   arm-linux-gnueabi-gcc arm-linux-gnueabihf-gcc make python3 zip unzip; do
+            printf '%-28s %s\n' "$t" "$(command -v "$t" 2>/dev/null || echo MISSING)"
+          done
+          aarch64-linux-gnu-gcc --version | head -n 2
+
+      - name: Integrate ReSukiSU
+        run: |
+          set -e
+          REF="${{ inputs.resukisu_ref }}"
+          URL="https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
+          if [ -z "$REF" ] || [ "$REF" = "main" ]; then
+            curl -LSs "$URL" | bash
+          else
+            curl -LSs "$URL" | bash -s "$REF"
+          fi
+
+      - name: Patch manual hooks
+        run: |
+          set -e
+          SCRIPT=""
+          for p in "$GITHUB_WORKSPACE/ci/.github/scripts/patch-resukisu-hooks.py" \
+                   "$GITHUB_WORKSPACE/ci/.github/workflows/patch-resukisu-hooks.py" \
+                   "$GITHUB_WORKSPACE/.github/scripts/patch-resukisu-hooks.py" \
+                   "$GITHUB_WORKSPACE/.github/workflows/patch-resukisu-hooks.py"; do
+            if [ -f "$p" ]; then SCRIPT="$p"; break; fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::找不到 patch-resukisu-hooks.py"
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -name 'patch-resukisu-hooks.py' -print
+            exit 1
+          fi
+          echo "script: $SCRIPT"
+          python3 "$SCRIPT" .
+
+      - name: Enable ReSukiSU kernel configs
+        run: |
+          set -e
+          DEF="${{ inputs.defconfig }}"
+          if [ -z "$DEF" ]; then
+            for c in arch/arm64/configs/vendor/picasso_user_defconfig \
+                     arch/arm64/configs/vendor/picasso_48m_user_defconfig \
+                     arch/arm64/configs/vendor/picasso_defconfig \
+                     arch/arm64/configs/vendor/picasso_48m_defconfig \
+                     arch/arm64/configs/picasso_defconfig; do
+              if [ -f "$c" ]; then DEF="$c"; break; fi
+            done
+          fi
+          if [ -z "$DEF" ] || [ ! -f "$DEF" ]; then
+            echo "::error::没找到 defconfig，请用 defconfig 输入框手动指定"
+            ls arch/arm64/configs/vendor 2>/dev/null | head -n 40 || true
+            exit 1
+          fi
+          echo "defconfig = $DEF"
+          if ! grep -q '^CONFIG_KSU=y' "$DEF"; then
+            {
+              echo ""
+              echo "# ---- ReSukiSU (non-GKI / manual hook) ----"
+              echo "CONFIG_KSU=y"
+              echo "# CONFIG_KSU_TRACEPOINT_HOOK is not set"
+              echo "CONFIG_KSU_MANUAL_HOOK=y"
+              echo "CONFIG_KALLSYMS_ALL=y"
+            } >> "$DEF"
+          fi
+          echo "DEFCONFIG=$DEF" >> "$GITHUB_ENV"
+          echo "DEFREL=${DEF#arch/arm64/configs/}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -e
+          if [ -f build.sh ]; then
+            echo "== 使用仓库自带 build.sh =="
+            sed -i "s|^DEFCONFIG_NAME=.*|DEFCONFIG_NAME=${DEFREL}|" build.sh
+            sed -i "s|^THREAD=.*|THREAD=${JOBS}|" build.sh
+            grep -E '^(DEFCONFIG_NAME|THREAD)=' build.sh
+            bash build.sh all
+          else
+            echo "== build.sh 不存在，走通用编译 =="
+            OUT="$PWD/dist-out"
+
+            COMPAT_ARG=""
+            if command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
+              COMPAT_ARG="CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+            elif command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
+              COMPAT_ARG="CROSS_COMPILE_COMPAT=arm-linux-gnueabihf-"
+            else
+              echo "::warning::没有 32 位 ARM 交叉编译器，不传 CROSS_COMPILE_COMPAT"
+            fi
+
+            # 用 GCC 而不是 clang：
+            #  - clang 会把内核的 -mlittle-endian 翻成 `-EL` 塞给汇编器，GNU as 不认；
+            #  - clang 目标文件 + GNU ld 在这棵树上有 dangerous relocation 问题。
+            # GCC 的 as/ld 本来就吃这套参数（-EL 本来就是 ld 的选项）。
+            # -fcommon：gcc 10+ 默认 -fno-common，4.19 老代码需要它。
+            MK=(make O="$OUT" ARCH=arm64
+                CC="aarch64-linux-gnu-gcc -fcommon"
+                CROSS_COMPILE=aarch64-linux-gnu-
+                HOSTCC=gcc HOSTCFLAGS=-fcommon)
+            if [ -n "$COMPAT_ARG" ]; then MK+=("$COMPAT_ARG"); fi
+            MK+=(-j"${JOBS}")
+
+            echo "== 生成 .config：$DEFREL =="
+            if ! "${MK[@]}" "$DEFREL" > /tmp/kdef.log 2>&1; then
+              echo "::error::defconfig 生成失败"; tail -n 40 /tmp/kdef.log; exit 1
+            fi
+            grep -E '^CONFIG_KSU|^CONFIG_KALLSYMS_ALL|^CONFIG_KPROBES' "$OUT/.config" || true
+
+            echo "== 编译 Image =="
+            if ! "${MK[@]}" Image > /tmp/kbuild.log 2>&1; then
+              echo "::error::内核编译失败，最后 100 行："
+              tail -n 100 /tmp/kbuild.log
+              exit 1
+            fi
+
+            KERN="$OUT/arch/arm64/boot/Image"
+            if [ ! -f "$KERN" ] && [ -f "$OUT/arch/arm64/boot/Image.gz" ]; then
+              gunzip -c "$OUT/arch/arm64/boot/Image.gz" > "$KERN"
+            fi
+            [ -f "$KERN" ] || { echo "::error::编译产物里没有 Image"; exit 1; }
+
+            "${MK[@]}" dtbo.img > /tmp/kdtbo.log 2>&1 || true
+            DTB="$OUT/arch/arm64/boot/dtb"
+            find "$OUT/arch/arm64/boot/dts/vendor/qcom" -name '*.dtb' -exec cat {} + \
+              > "$DTB" 2>/dev/null || true
+
+            echo "== 编译内核模块 =="
+            if ! "${MK[@]}" modules > /tmp/kmod.log 2>&1; then
+              echo "::warning::模块编译失败（仍然出包，但 MIUI 上可能缺模块）"
+              tail -n 30 /tmp/kmod.log || true
+            fi
+
+            curl -L -o /tmp/ak3.zip \
+              https://codeload.github.com/EndCredits/AnyKernel3/zip/refs/heads/picasso
+            unzip -q -o /tmp/ak3.zip -d /tmp
+            AK3=/tmp/AnyKernel3-picasso
+            cp "$KERN" "$AK3/Image"
+            if [ -s "$DTB" ]; then cp "$DTB" "$AK3/dtb"; fi
+            if [ -f "$OUT/arch/arm64/boot/dtbo.img" ]; then
+              cp "$OUT/arch/arm64/boot/dtbo.img" "$AK3/dtbo.img"
+            fi
+
+            MODDIR="$AK3/modules/vendor/lib/modules"
+            mkdir -p "$MODDIR"
+            find "$OUT" -name '*.ko' -exec cp -f {} "$MODDIR"/ \; 2>/dev/null || true
+            KOCOUNT=$(find "$MODDIR" -name '*.ko' | wc -l)
+            echo "打包模块数量: $KOCOUNT"
+            if [ "$KOCOUNT" -gt 0 ]; then
+              sed -i 's/^do\.modules=0/do.modules=1/' "$AK3/anykernel.sh"
+              {
+                echo ""
+                echo "## ReSukiSU: install modules matching this kernel"
+                echo 'if [ "$(file_getprop $home/anykernel.sh do.modules)" = "1" ]; then'
+                echo '  ui_print " ";'
+                echo '  ui_print "Installing kernel modules...";'
+                echo '  for d in /vendor /system; do'
+                echo '    if [ -d "$d/lib/modules" ]; then'
+                echo '      mount -o rw,remount "$d" 2>/dev/null;'
+                echo '      cp -f "$home/modules$d/lib/modules/"*.ko "$d/lib/modules/" 2>/dev/null;'
+                echo '      ui_print "  modules -> $d/lib/modules";'
+                echo '    fi;'
+                echo '  done;'
+                echo '  ui_print "Modules done.";'
+                echo 'fi'
+              } >> "$AK3/anykernel.sh"
+            fi
+
+            (cd "$AK3" && zip -q -r "$OUT/resukisu-picasso-$(date +%Y%m%d%H%M).zip" .)
+            mv "$OUT" "$PWD/out"
+          fi
+
+      - name: Verify hooks in source
+        if: always()
+        run: |
+          grep -n "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c 2>/dev/null || true
+
+      - name: Download ReSukiSU manager
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p manager
+          curl -L -o /tmp/manager.zip \
+            https://nightly.link/ReSukiSU/ReSukiSU/workflows/build-manager/main/Manager-release.zip
+          unzip -o -q /tmp/manager.zip -d manager || true
+          find manager -name '*.apk' -print
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          for base in out ../out dist-out; do
+            [ -d "$base" ] || continue
+            find "$base" -maxdepth 3 -name '*.zip' -exec cp -t dist {} \;
+          done
+          while IFS= read -r apk; do cp "$apk" dist/; done < <(find manager -name '*.apk' 2>/dev/null || true)
+          ls -lh dist || true
+          sha256sum dist/* 2>/dev/null || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: picasso-resukisu
+          path: kernel/dist/*
+          if-no-files-found: warn
+          retention-days: 14
