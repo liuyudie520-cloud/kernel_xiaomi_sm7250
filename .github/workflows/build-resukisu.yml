@@ -68,6 +68,7 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
             zip unzip curl wget git python3 xz-utils
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu || true
           sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi \
             || sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf \
             || true
@@ -209,11 +210,24 @@ jobs:
               echo "::warning::没有 32 位 ARM 交叉编译器，不传 CROSS_COMPILE_COMPAT"
             fi
 
-            # 目标侧：给 clang 准备一个"无前缀名"的 aarch64 binutils 目录（as/ld/objcopy），
-            # 因为 clang 找汇编器时用的是不带前缀的 `as`。
+            # 目标侧：clang 会调用不带前缀的 `as`，而小米 Makefile 传的 -mlittle-endian
+            # 会被 clang 翻成 `-EL` 丢给汇编器，GNU as 不认这个参数 -> 包装一层过滤掉。
             WRAP="$GITHUB_WORKSPACE/binutils"
             mkdir -p "$WRAP"
-            for t in as ld objcopy objdump nm strip ar; do
+            AS_REAL=$(command -v aarch64-linux-gnu-as || true)
+            LD_REAL=$(command -v aarch64-linux-gnu-ld || true)
+            if [ -z "$AS_REAL" ] || [ -z "$LD_REAL" ]; then
+              echo "::error::缺少 aarch64 binutils（aarch64-linux-gnu-as / -ld）"
+              exit 1
+            fi
+            printf '%s\n' '#!/bin/bash' 'args=()' \
+              'for a in "$@"; do case "$a" in -EL|-EB) ;; *) args+=("$a");; esac; done' \
+              "exec $AS_REAL \"\${args[@]}\"" > "$WRAP/as"
+            printf '%s\n' '#!/bin/bash' 'args=()' \
+              'for a in "$@"; do case "$a" in -EL|-EB) ;; *) args+=("$a");; esac; done' \
+              "exec $LD_REAL \"\${args[@]}\"" > "$WRAP/ld"
+            chmod +x "$WRAP/as" "$WRAP/ld"
+            for t in objcopy objdump nm strip ar; do
               if command -v "aarch64-linux-gnu-$t" >/dev/null 2>&1; then
                 ln -sf "$(command -v "aarch64-linux-gnu-$t")" "$WRAP/$t"
               fi
@@ -224,7 +238,8 @@ jobs:
             # 否则会被上面 WRAP 里的 aarch64 版本顶掉。
             # HOSTCFLAGS=-fcommon：gcc 10+ 默认 -fno-common，老内核的 dtc 会 yylloc 重定义。
             MK=(make O="$OUT" ARCH=arm64 CC="${CLANG_CC:-clang}" CLANG_TRIPLE=aarch64-linux-gnu-
-                CROSS_COMPILE=aarch64-linux-gnu- "HOSTCC=gcc -B/usr/bin" HOSTCFLAGS=-fcommon)
+                CROSS_COMPILE=aarch64-linux-gnu- "HOSTCC=gcc -B/usr/bin" HOSTCFLAGS=-fcommon
+                LD="$WRAP/ld")
             if [ -n "$COMPAT_ARG" ]; then MK+=("$COMPAT_ARG"); fi
             MK+=(-j"${JOBS}")
 
