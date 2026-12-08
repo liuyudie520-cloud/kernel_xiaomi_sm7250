@@ -152,13 +152,28 @@ jobs:
               echo "::warning::没有 32 位 ARM 交叉编译器，不传 CROSS_COMPILE_COMPAT"
             fi
 
+            # 放宽树里的 -Werror：4.19 的老写法（K&R 空参数、隐式声明等）在
+            # GCC 11 下会变成 hard error，逐个改不现实，统一降级成警告。
+            echo "== 放宽 -Werror =="
+            WERR=$(grep -rIl --include='Makefile' --include='Makefile.*' \
+                        --include='Kbuild' --include='*.mk' -- '-Werror' . 2>/dev/null || true)
+            if [ -n "$WERR" ]; then
+              echo "$WERR"
+              echo "$WERR" | xargs -r sed -i \
+                -e 's/-Werror-implicit-function-declaration//g' \
+                -e 's/-Werror=[A-Za-z0-9_,-]*//g' \
+                -e 's/-Werror\b//g'
+            else
+              echo "树里没有 -Werror"
+            fi
+
             # 用 GCC 而不是 clang：
             #  - clang 会把内核的 -mlittle-endian 翻成 `-EL` 塞给汇编器，GNU as 不认；
             #  - clang 目标文件 + GNU ld 在这棵树上有 dangerous relocation 问题。
             # GCC 的 as/ld 本来就吃这套参数（-EL 本来就是 ld 的选项）。
             # -fcommon：gcc 10+ 默认 -fno-common，4.19 老代码需要它。
             MK=(make O="$OUT" ARCH=arm64
-                CC="aarch64-linux-gnu-gcc -fcommon"
+                CC="aarch64-linux-gnu-gcc -fcommon -Wno-error"
                 CROSS_COMPILE=aarch64-linux-gnu-
                 HOSTCC=gcc HOSTCFLAGS=-fcommon)
             if [ -n "$COMPAT_ARG" ]; then MK+=("$COMPAT_ARG"); fi
