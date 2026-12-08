@@ -125,6 +125,7 @@ jobs:
               echo "# CONFIG_KSU_TRACEPOINT_HOOK is not set"
               echo "CONFIG_KSU_MANUAL_HOOK=y"
               echo "CONFIG_KALLSYMS_ALL=y"
+              echo "# CONFIG_MODVERSIONS is not set"
             } >> "$DEF"
           fi
           echo "DEFCONFIG=$DEF" >> "$GITHUB_ENV"
@@ -183,6 +184,15 @@ jobs:
               grep -n -A1 '__bad_copy' "$TH" | head -n 12 || true
             else
               echo "::warning::没有 $TH"
+            fi
+
+            # gsi.c 的 __packed 用法会让 genksyms 算不出 CRC，链接期变成非法 ABS32
+            # 重定位（dangerous relocation / R_AARCH64_ABS32）。按 LineageOS 对
+            # sm7250 的官方修复，去掉使用处的 __packed（定义处保留）。
+            GSI=drivers/platform/msm/gsi/gsi.c
+            if [ -f "$GSI" ]; then
+              sed -i 's/union __packed gsi_channel_scratch/union gsi_channel_scratch/g' "$GSI"
+              echo "gsi.c: __packed 使用处已清理"
             fi
 
             # 用 GCC 而不是 clang：
