@@ -105,13 +105,23 @@ jobs:
           fi
           chmod +x "$BIN"/* 2>/dev/null || true
           echo "clang bin: $BIN"
-          echo "$BIN" >> "$GITHUB_PATH"
-          "$BIN/clang" --version | head -n 2
+
+          # 只暴露 clang 本体，绝不把 clang 自带的 as/ld 放上 PATH，
+          # 否则会顶掉系统的 GNU binutils（内核会报 -EL 未识别、.inst 损坏）。
+          CLEAN="$GITHUB_WORKSPACE/clangbin"
+          mkdir -p "$CLEAN"
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            if [ -e "$BIN/$t" ]; then ln -sf "$BIN/$t" "$CLEAN/$t"; fi
+          done
+          echo "$CLEAN" >> "$GITHUB_PATH"
+          echo "CLANG_CC=$CLEAN/clang" >> "$GITHUB_ENV"
+          "$CLEAN/clang" --version | head -n 2
 
       - name: Toolchain check
         run: |
-          for t in clang llvm-objdump llvm-strip aarch64-linux-gnu-gcc \
-                   arm-linux-gnueabi-gcc arm-linux-gnueabihf-gcc make python3 zip unzip; do
+          for t in clang llvm-objdump llvm-strip aarch64-linux-gnu-gcc aarch64-linux-gnu-as \
+                   aarch64-linux-gnu-ld arm-linux-gnueabi-gcc arm-linux-gnueabihf-gcc \
+                   make python3 zip unzip; do
             printf '%-28s %s\n' "$t" "$(command -v "$t" 2>/dev/null || echo MISSING)"
           done
           clang --version | head -n 2 || true
@@ -199,10 +209,23 @@ jobs:
               echo "::warning::没有 32 位 ARM 交叉编译器，不传 CROSS_COMPILE_COMPAT"
             fi
 
-            MK=(make O="$OUT" ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
-                CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1)
+            # 目标侧：给 clang 准备一个"无前缀名"的 aarch64 binutils 目录（as/ld/objcopy），
+            # 因为 clang 找汇编器时用的是不带前缀的 `as`。
+            WRAP="$GITHUB_WORKSPACE/binutils"
+            mkdir -p "$WRAP"
+            for t in as ld objcopy objdump nm strip ar; do
+              if command -v "aarch64-linux-gnu-$t" >/dev/null 2>&1; then
+                ln -sf "$(command -v "aarch64-linux-gnu-$t")" "$WRAP/$t"
+              fi
+            done
+            export PATH="$WRAP:$PATH"
+
+            # HOSTCC 加 -B/usr/bin：让 host 工具（dtc 等）用回 x86 的 as/ld，
+            # 否则会被上面 WRAP 里的 aarch64 版本顶掉。
+            # HOSTCFLAGS=-fcommon：gcc 10+ 默认 -fno-common，老内核的 dtc 会 yylloc 重定义。
+            MK=(make O="$OUT" ARCH=arm64 CC="${CLANG_CC:-clang}" CLANG_TRIPLE=aarch64-linux-gnu-
+                CROSS_COMPILE=aarch64-linux-gnu- "HOSTCC=gcc -B/usr/bin" HOSTCFLAGS=-fcommon)
             if [ -n "$COMPAT_ARG" ]; then MK+=("$COMPAT_ARG"); fi
-            if command -v llvm-objdump >/dev/null 2>&1; then MK+=(OBJDUMP=llvm-objdump); fi
             MK+=(-j"${JOBS}")
 
             echo "== 生成 .config：$DEFREL =="
