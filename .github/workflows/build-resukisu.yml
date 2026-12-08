@@ -95,20 +95,8 @@ jobs:
       - name: Patch manual hooks
         run: |
           set -e
-          SCRIPT=""
-          for p in "$GITHUB_WORKSPACE/ci/.github/scripts/patch-resukisu-hooks.py" \
-                   "$GITHUB_WORKSPACE/ci/.github/workflows/patch-resukisu-hooks.py" \
-                   "$GITHUB_WORKSPACE/.github/scripts/patch-resukisu-hooks.py" \
-                   "$GITHUB_WORKSPACE/.github/workflows/patch-resukisu-hooks.py"; do
-            if [ -f "$p" ]; then SCRIPT="$p"; break; fi
-          done
-          if [ -z "$SCRIPT" ]; then
-            echo "::error::找不到 patch-resukisu-hooks.py"
-            find "$GITHUB_WORKSPACE" -maxdepth 5 -name 'patch-resukisu-hooks.py' -print
-            exit 1
-          fi
-          echo "script: $SCRIPT"
-          python3 "$SCRIPT" .
+          echo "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" | base64 -d | gunzip > /tmp/patch_ksu.py
+          python3 /tmp/patch_ksu.py .
 
       - name: Enable ReSukiSU kernel configs
         run: |
@@ -184,8 +172,21 @@ jobs:
 
             echo "== 编译 Image =="
             if ! "${MK[@]}" Image > /tmp/kbuild.log 2>&1; then
-              echo "::error::内核编译失败，最后 100 行："
-              tail -n 100 /tmp/kbuild.log
+              echo "::error::内核编译失败"
+              echo "=========== 错误行 ==========="
+              grep -n -E 'error:|\berror\b|Error [0-9]|错误：' /tmp/kbuild.log \
+                | grep -v 'Werror' | head -n 40 || true
+              FIRST=$(grep -n -m1 -E 'error:|Error [0-9]|错误：' /tmp/kbuild.log \
+                      | cut -d: -f1 || true)
+              if [ -n "$FIRST" ]; then
+                START=$((FIRST - 10)); [ "$START" -lt 1 ] && START=1
+                END=$((FIRST + 30))
+                echo "=========== 首个错误上下文（行 $START-$END）==========="
+                sed -n "${START},${END}p" /tmp/kbuild.log
+              else
+                echo "=========== 没抓到 error:，打印最后 80 行 ==========="
+                tail -n 80 /tmp/kbuild.log
+              fi
               exit 1
             fi
 
