@@ -1,0 +1,39 @@
+name: Make vbmeta (verity disabled)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vbmeta:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Fetch avbtool
+        run: |
+          set -e
+          curl -L -o avbtool.py \
+            https://raw.githubusercontent.com/LineageOS/android_external_avb/lineage-21.0/avbtool.py
+          wc -l avbtool.py
+
+      - name: Build empty vbmeta with verification disabled
+        run: |
+          set -e
+          python3 avbtool.py make_vbmeta_image \
+            --algorithm NONE --flags 2 --padding_size 4096 \
+            --output vbmeta_disabled.img
+          ls -l vbmeta_disabled.img
+          echo "---- info ----"
+          python3 avbtool.py info_image --image vbmeta_disabled.img || true
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbmeta-disabled
+          path: vbmeta_disabled.img
+          if-no-files-found: error
+          retention-days: 30
